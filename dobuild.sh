@@ -113,14 +113,19 @@ usage() {
   cat <<'EOF'
 Usage: dobuild.sh <command>
 
-  compiler    LLVM + the Swift compiler + the standard library only (no
-              libdispatch/Foundation).  Faster loop for compiler/stdlib work.
-  foundation  The whole toolchain: compiler + stdlib + C++ interop +
-              libdispatch + Foundation (what most people want first).
-  all         Alias for 'foundation'.
+  compiler        LLVM + the Swift compiler + the standard library only (no
+                  libdispatch/Foundation).  Faster loop for compiler/stdlib work.
+  compiler-tests  Same as 'compiler' but also builds the lit test tools (sil-opt,
+                  swift-frontend as sil-opt, …) so you can run test/ .sil FileCheck
+                  tests locally.  Switching between 'compiler' and 'compiler-tests'
+                  needs a CMakeCache reconfigure (delete the swift CMakeCache.txt).
+  foundation      The whole toolchain: compiler + stdlib + C++ interop +
+                  libdispatch + Foundation (what most people want first).
+  all             Alias for 'foundation'.
 
 Run inside the dev shell, e.g.:
   nix develop .#compiler --command bash dobuild.sh compiler
+  nix develop .#compiler --command bash dobuild.sh compiler-tests
   nix develop .#full     --command bash dobuild.sh foundation
 See README.md ("2. Build") and CONTRIBUTING.md for which to pick.
 EOF
@@ -134,6 +139,14 @@ case "${1:-}" in
       "--extra-cmake-options=-DSWIFT_STDLIB_EXTRA_SWIFT_COMPILE_FLAGS='-Xcc;--gcc-toolchain=${SWIFT_GCC_TOOLCHAIN};-no-verify-emitted-module-interface'" \
       "--extra-cmake-options=-DSWIFT_SDK_LINUX_CXX_OVERLAY_SWIFT_COMPILE_FLAGS='-Xcc;--gcc-toolchain=${SWIFT_GCC_TOOLCHAIN}'" \
       "--extra-cmake-options=-DSWIFT_INCLUDE_TESTS:BOOL=FALSE"
+    ;;
+  compiler-tests)   # 'compiler' + the lit test tools (sil-opt); see usage() note on reconfigure
+    exec utils/build-script --release-debuginfo --debug-swift --sccache \
+      "--extra-cmake-options=-DLLVM_PARALLEL_LINK_JOBS=1" \
+      "--extra-cmake-options=-DSWIFT_SDK_LINUX_ARCH_x86_64_PATH=${SWIFT_GLIBC_SYSROOT}" \
+      "--extra-cmake-options=-DSWIFT_STDLIB_EXTRA_SWIFT_COMPILE_FLAGS='-Xcc;--gcc-toolchain=${SWIFT_GCC_TOOLCHAIN};-no-verify-emitted-module-interface'" \
+      "--extra-cmake-options=-DSWIFT_SDK_LINUX_CXX_OVERLAY_SWIFT_COMPILE_FLAGS='-Xcc;--gcc-toolchain=${SWIFT_GCC_TOOLCHAIN}'" \
+      "--extra-cmake-options=-DSWIFT_INCLUDE_TESTS:BOOL=TRUE"
     ;;
   foundation|all)   # 'all' = foundation for now; extensible later
     exec utils/build-script --release-debuginfo --debug-swift --sccache \

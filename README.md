@@ -84,6 +84,15 @@ swift-workspace/        ← this repo (swift-nixos), cloned
   (llvm-project, swift-syntax, corelibs, …) to the revisions that match your `swift/` HEAD,
   keeping the workspace internally consistent so the siblings move *with* swift. Run it the
   same way: `nix develop --command swift/utils/update-checkout`.
+- **If you pulled `swift/` but the siblings lagged, the C++ build breaks first.** Two typical
+  symptoms of a stale workspace: `fatal error: 'clang/DependencyScanning/...' file not found`
+  (old `llvm-project`) and ``ASTGen ... has no member 'macroExpansionDecl'`` (old
+  `swift-syntax`). Resync the siblings *without* moving your `swift/` feature branch:
+  ```sh
+  swift/utils/update-checkout --scheme main --skip-repository swift --reset-to-remote
+  ```
+  (`--skip-repository swift` keeps your branch; `--match-timestamp` alone is not enough — it
+  can leave a sibling stale.) Then rebuild. LLVM is cached after the first pass.
 - **The flake/`dobuild.sh` fixes are the part you maintain.** The NixOS-specific fixes (the
   `#include_next` glibc ordering, the sysroot, the rpath/`-rpath-link` flags; see *What was
   fixed* below) are tuned against the pinned toolchain (gcc 15.2.0 / glibc 2.42). Building
@@ -107,17 +116,30 @@ nix develop --command bash dobuild.sh foundation
 
 ### Pick the build that matches what you want to work on
 
-| I want to contribute to...        | Dev shell                | Build command             |
-| --------------------------------- | ------------------------ | ------------------------- |
-| Compiler (Sema, SIL, diagnostics) | `nix develop .#compiler` | `./dobuild.sh compiler`   |
-| Standard library                  | `nix develop .#compiler` | `./dobuild.sh compiler`   |
-| C++ interop overlay (CxxStdlib)   | `nix develop .#compiler` | `./dobuild.sh compiler`   |
-| Foundation / libdispatch          | `nix develop .#full`     | `./dobuild.sh foundation` |
+| I want to contribute to...        | Dev shell                | Build command                 |
+| --------------------------------- | ------------------------ | ----------------------------- |
+| Compiler (Sema, SIL, diagnostics) | `nix develop .#compiler` | `./dobuild.sh compiler`       |
+| Standard library                  | `nix develop .#compiler` | `./dobuild.sh compiler`       |
+| C++ interop overlay (CxxStdlib)   | `nix develop .#compiler` | `./dobuild.sh compiler`       |
+| Running the `.sil` FileCheck tests| `nix develop .#compiler` | `./dobuild.sh compiler-tests` |
+| Foundation / libdispatch          | `nix develop .#full`     | `./dobuild.sh foundation`     |
 
 `./dobuild.sh compiler` builds the compiler, stdlib, and C++ interop overlay in a single
 pass (they cannot be separated in build-script) and skips Foundation. Use it for
 compiler, stdlib, or C++ interop work. `./dobuild.sh foundation` adds libdispatch and
 Foundation on top. See CONTRIBUTING.md for the full edit -> rebuild -> test loop.
+
+`./dobuild.sh compiler-tests` is `compiler` plus the lit test tools, so you can run the
+SIL optimizer's FileCheck tests locally (`sil-opt` is a symlink to `swift-frontend`; it is
+*not* built by plain `compiler`). Switching between `compiler` and `compiler-tests` flips
+`SWIFT_INCLUDE_TESTS`, which is cached, so delete the swift `CMakeCache.txt` (see below) when
+you change. Run one test directly, e.g.:
+
+```sh
+B=build/Ninja-RelWithDebInfoAssert+swift-DebugAssert
+$B/swift-linux-x86_64/bin/sil-opt -enable-sil-verify-all test/SILOptimizer/foo.sil <passes> \
+  | $B/llvm-linux-x86_64/bin/FileCheck test/SILOptimizer/foo.sil
+```
 
 After a build, sanity-check it with: `nix run .#smoke-test`
 
