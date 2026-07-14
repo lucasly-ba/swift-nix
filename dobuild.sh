@@ -103,7 +103,9 @@
 # in the link phase (~1h30 in), often taking the terminal/session with it. Serialise links
 # so only one runs at a time.  Bump to 2 if you have plenty of RAM + swap and want it faster.
 set -u
-cd "$(dirname "$0")/swift"
+ROOT="$(cd "$(dirname "$0")" && pwd)"          # swift-nixos repo root (build/ + lsp/ live here)
+BUILD_DIR="$ROOT/build/Ninja-RelWithDebInfoAssert+swift-DebugAssert"
+cd "$ROOT/swift"
 
 # Sub-commands wrap the SAME build-script invocation below; see the big comment
 # block above for why each flag is there.  `compiler` drops the corelibs
@@ -122,11 +124,18 @@ Usage: dobuild.sh <command>
   foundation      The whole toolchain: compiler + stdlib + C++ interop +
                   libdispatch + Foundation (what most people want first).
   all             Alias for 'foundation'.
+  lsp             Refresh the sourcekit-lsp compile database (merged-compile-commands.json)
+                  + the gitignored symlinks. Run this after ANY build that regenerates the
+                  ninja compile DB, else completion/goto-def on SwiftCompilerSources break
+                  (the LSP's plain toolchain swiftc lacks the nix wrapper's libc/libstdc++
+                  header injection). Fast (no compilation). Add --index to also rebuild the
+                  cross-file index (slow; only needed when SwiftCompilerSources changes).
 
 Run inside the dev shell, e.g.:
   nix develop .#compiler --command bash dobuild.sh compiler
   nix develop .#compiler --command bash dobuild.sh compiler-tests
   nix develop .#full     --command bash dobuild.sh foundation
+  nix develop .#full     --command bash dobuild.sh lsp
 See README.md ("2. Build") and CONTRIBUTING.md for which to pick.
 EOF
 }
@@ -157,6 +166,26 @@ case "${1:-}" in
       "--extra-cmake-options=-DSWIFT_STDLIB_EXTRA_SWIFT_COMPILE_FLAGS='-Xcc;--gcc-toolchain=${SWIFT_GCC_TOOLCHAIN};-no-verify-emitted-module-interface'" \
       "--extra-cmake-options=-DSWIFT_SDK_LINUX_CXX_OVERLAY_SWIFT_COMPILE_FLAGS='-Xcc;--gcc-toolchain=${SWIFT_GCC_TOOLCHAIN}'" \
       "--extra-cmake-options=-DSWIFT_INCLUDE_TESTS:BOOL=FALSE"
+    ;;
+  lsp)
+    # Refresh the sourcekit-lsp compile DB + symlinks (see usage()). Runs in the current
+    # dev shell so SWIFT_GCC_TOOLCHAIN / SWIFT_GLIBC_SYSROOT are set.
+    if [ "${2:-}" = "--index" ]; then
+      idx="$BUILD_DIR/lsp-scripts/run_index_all.sh"
+      if [ -x "$idx" ] || [ -f "$idx" ]; then
+        echo ">>> rebuilding cross-file index (slow)…"
+        bash "$idx"
+      else
+        echo "!! index script not found ($idx); skipping index rebuild" >&2
+      fi
+    fi
+    python3 "$ROOT/lsp/gen_compile_db.py" "$BUILD_DIR" || exit 1
+    # Two gitignored symlinks the LSP needs: one at the git repo root (clangd/C++ + the
+    # sourcekit-lsp fallback) and one inside SwiftCompilerSources (helix roots the Swift
+    # workspace there because of its Package.swift).
+    ln -sfn "$BUILD_DIR/merged-compile-commands.json" "$ROOT/swift/compile_commands.json"
+    ln -sfn "$BUILD_DIR/merged-compile-commands.json" "$ROOT/swift/SwiftCompilerSources/compile_commands.json"
+    echo ">>> compile DB refreshed. In each helix window on Swift: :lsp-restart"
     ;;
   *)
     usage

@@ -8,6 +8,8 @@
 !/flake.nix
 !/flake.lock
 !/dobuild.sh
+!/lsp
+!/lsp/**
 !/README.md
 !/HACKING.md
 !/CONTRIBUTING.md

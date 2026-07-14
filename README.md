@@ -313,6 +313,13 @@ what `SwiftCompilerSources` needs. The pieces, all under `build/`:
   so the Swift workspace roots there and looks for the database next to it, not at the repo
   root. Miss the second one and every Swift file falls back to *"No such module 'SIL'"* with no
   goto-definition. The entries are absolute paths, so the same merged file serves both roots.
+  Each Swift entry must also carry `-Xcc --gcc-toolchain` and `-Xcc --sysroot`: the captured
+  ninja args have no libc/libstdc++ include paths (the ninja build got them from the nix clang
+  wrapper's `CCC_OVERRIDE_OPTIONS`, which the plain toolchain swiftc the LSP drives does not
+  replay), so without them the C++-interop bridging modules fail to build with `'assert.h' file
+  not found` and completion dies while the server retries in a loop. `dobuild.sh lsp` generates
+  this merged database (with those flags) and both symlinks in one step; **re-run it after any
+  build that regenerates the ninja compile database**, or completion/goto-def silently break.
 - **The two SourceKit plugins.** Hover works through plain sourcekitd, but completion routes
   through `libSwiftSourceKitClientPlugin.so` and `libSwiftSourceKitPlugin.so`. Build them and
   drop them into the toolchain's `usr/lib/` (where `Toolchain.findDylib` looks, next to
