@@ -91,7 +91,7 @@ swift-workspace/        ← this repo (swift-nixos), cloned
   ```sh
   swift/utils/update-checkout --scheme main --skip-repository swift --reset-to-remote
   ```
-  (`--skip-repository swift` keeps your branch; `--match-timestamp` alone is not enough — it
+  (`--skip-repository swift` keeps your branch; `--match-timestamp` alone is not enough, it
   can leave a sibling stale.) Then rebuild. LLVM is cached after the first pass.
 - **The flake/`dobuild.sh` fixes are the part you maintain.** The NixOS-specific fixes (the
   `#include_next` glibc ordering, the sysroot, the rpath/`-rpath-link` flags; see *What was
@@ -259,8 +259,8 @@ echo 'import Foundation; print(UUID(), Date(timeIntervalSince1970: 0))' > hello.
 Both language servers work against this build: **clangd** for the C++ compiler sources, and
 **sourcekit-lsp** for the Swift optimizer passes in `SwiftCompilerSources/`. Neither writes
 inside the Swift tree: all they need is a gitignored `compile_commands.json` symlink at the
-repo root, plus artifacts under `build/`. Examples below are for helix; the same commands and
-flags carry over to any LSP client (nvim, VS Code, emacs).
+repo root, plus artifacts under `build/`. The commands and flags below are editor-agnostic;
+plug them into whichever LSP client you use (nvim, VS Code, emacs, and so on).
 
 ### C++ (clangd)
 
@@ -275,13 +275,11 @@ ln -sfn "$PWD/build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/swift-linux-x86
 The one NixOS gotcha: the database's compiler is the nix **clang wrapper**, which injects the
 glibc, libstdc++ and gcc include paths at runtime via `CCC_OVERRIDE_OPTIONS`. clangd does not
 replay that, so `<utility>` and `stddef.h` come up as *"file not found"*. Launch clangd with
-`--query-driver` so it interrogates the real build compiler and picks those paths up:
+`--query-driver` so it interrogates the real build compiler and picks those paths up. Whatever
+your editor's clangd integration, the launch arguments are:
 
-```toml
-# ~/.config/helix/languages.toml
-[language-server.clangd]
-command = "clangd"
-args = ["--query-driver=/nix/store/*/bin/*g++", "--background-index"]
+```
+clangd --query-driver=/nix/store/*/bin/*g++ --background-index
 ```
 
 A `.clangd` with `--gcc-install-dir=` is *not* enough (it still misses the builtin `stddef.h`);
@@ -312,36 +310,63 @@ what `SwiftCompilerSources` needs. The pieces, all under `build/`:
   it, and a bare `swiftc` gives *"Failed to determine toolchain"* and empty results. You need
   **two** gitignored symlinks to this merged file: one at the git repo root (clangd roots there,
   via `.git`), and one inside `SwiftCompilerSources/`, because that folder has a `Package.swift`
-  so helix roots the Swift workspace there and looks for the database next to it, not at the repo
+  so the Swift workspace roots there and looks for the database next to it, not at the repo
   root. Miss the second one and every Swift file falls back to *"No such module 'SIL'"* with no
   goto-definition. The entries are absolute paths, so the same merged file serves both roots.
 - **The two SourceKit plugins.** Hover works through plain sourcekitd, but completion routes
   through `libSwiftSourceKitClientPlugin.so` and `libSwiftSourceKitPlugin.so`. Build them and
   drop them into the toolchain's `usr/lib/` (where `Toolchain.findDylib` looks, next to
   `libsourcekitdInProc.so`). Without them completion returns `missing key.offset`, 0 items.
-- **A launcher** at `…/sourcekit-lsp-cmake-build/bin/sourcekit-lsp-nixos`. helix starts the
+- **A launcher** at `…/sourcekit-lsp-cmake-build/bin/sourcekit-lsp-nixos`. Your editor starts the
   server from a plain shell, so the launcher pulls in the `.#full` environment itself. It uses
   `nix print-dev-env`, *not* `nix develop --command`: the latter runs the flake shellHook, whose
   banner lands on stdout and corrupts the LSP JSON-RPC stream. It then exports
   `SOURCEKIT_TOOLCHAIN_PATH` (so requests use your `sourcekitd`) and forces
   `--default-workspace-type compilationDatabase`.
 
-Point helix at the launcher:
+Point your editor's Swift language server at that launcher; its path is the command to run:
 
-```toml
-# ~/.config/helix/languages.toml
-[language-server.sourcekit-lsp]
-command = "…/build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/sourcekit-lsp-cmake-build/bin/sourcekit-lsp-nixos"
-
-[[language]]
-name = "swift"
-language-servers = ["sourcekit-lsp"]
+```
+build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/sourcekit-lsp-cmake-build/bin/sourcekit-lsp-nixos
 ```
 
 Open a file under `SwiftCompilerSources/`, give the first module build ~25s, and hover plus
-completion work. The build steps above are captured under
-`build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/lsp-scripts/`; folding them into a single
-`dobuild.sh sourcekit-lsp` sub-command is the next step.
+completion work.
+
+**Cross-file goto-definition, find-references, call hierarchy and workspace symbols need two more
+pieces**, because the compilation-database build server does not build an index itself, it only
+reads a prebuilt one whose path it takes from an `-index-store-path` argument in the database:
+
+- **A prebuilt index store, compiled from the 6.5 modules.** The build tree's
+  `SwiftCompilerSources/*.swiftmodule` are the **bootstrap 5.10.1** ones, which your 6.5-dev
+  sourcekitd cannot load, so `import SIL` half-fails and cursor-info resolves nothing outside the
+  open file (the file still shows zero diagnostics, which hides the cause). Rebuild the four
+  modules (`Basic`, `AST`, `SIL`, `Optimizer`) with your 6.5 swiftc, both into a scratch module
+  dir and with `-index-store-path`, then **prepend `-I <that scratch dir>`** to every Swift entry
+  in the database so sourcekitd loads the matching 6.5 modules instead of the 5.10.1 tree ones.
+  On NixOS the recompile needs `-Xcc --gcc-toolchain` (libstdc++) and `-Xcc --sysroot` (glibc
+  headers, else `'assert.h' file not found`), which the captured ninja args do not carry.
+  Index-while-building in whole-module mode needs one index-unit output per source file, so it
+  runs multi-threaded WMO with an `-output-file-map`; a single `-o` gives *"index output
+  filenames do not match input source files"*. Finally append `-index-store-path <store>` to the
+  database so the build server discovers it.
+- **The `libIndexStore` the index reader dlopen's.** sourcekit-lsp looks for `libIndexStore.so`
+  under `<toolchain>/lib/`; it is built in the LLVM tree instead, so symlink it in. Without it the
+  index never opens (no `IndexDatabase` directory appears) and only file-local goto-def works:
+  ```sh
+  B=build/Ninja-RelWithDebInfoAssert+swift-DebugAssert
+  ln -sfn "$PWD/$B/llvm-linux-x86_64/lib/libIndexStore.so.21.0" \
+    "$B/toolchain-linux-x86_64/usr/lib/libIndexStore.so.21.0"
+  ln -sfn libIndexStore.so.21.0 "$B/toolchain-linux-x86_64/usr/lib/libIndexStore.so"
+  ```
+
+With all of it in place, every LSP feature works on `SwiftCompilerSources/`: hover, completion,
+goto-definition, type and implementation, find-references, document and workspace symbols,
+document highlight, signature help, semantic tokens, call hierarchy, folding ranges, inlay hints,
+and rename. The scratch module dir is now a **dependency** of the server, not throwaway; only
+regenerate it when the SwiftCompilerSources sources change. The build steps above are captured
+under `build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/lsp-scripts/`; folding them into a
+single `dobuild.sh sourcekit-lsp` sub-command is the next step.
 
 ---
 
@@ -439,8 +464,8 @@ compiler, so its binary modules load directly and no `.swiftinterface` rebuild h
 | libdispatch                       | ✅ builds                                |
 | Foundation                        | ✅ builds, verified `import Foundation` (Date/JSON/UUID/NSString…) |
 | Relocatable installed toolchain   | ⚠️ assemble with `ninja … install DESTDIR=…` (see *import Foundation*) |
-| C++ LSP (clangd)                  | ✅ works in helix, hover/completion/diagnostics (see §4) |
-| Swift LSP (sourcekit-lsp)         | ✅ works on `SwiftCompilerSources/`, hover/completion; ⚠️ build not yet one command (see §4) |
+| C++ LSP (clangd)                  | ✅ hover/completion/diagnostics (see §4) |
+| Swift LSP (sourcekit-lsp)         | ✅ works on `SwiftCompilerSources/`, all features: hover/completion/goto-def/find-refs/call-hierarchy/rename; ⚠️ build not yet one command (see §4) |
 
 A clean single `dobuild.sh` run builds the compiler, the stdlib, the C++ interop overlay,
 libdispatch **and Foundation**, exiting 0 (0 failures) in ~40 min on a warm cache.
