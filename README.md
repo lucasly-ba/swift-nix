@@ -1,4 +1,4 @@
-# Build Swift from source on NixOS (compiler + C++ interop + Foundation + editor LSP)
+# Build Swift from source on NixOS (compiler + C++ interop + Foundation + sourcekit-lsp)
 
 **The entry point for contributing to [`swiftlang/swift`](https://github.com/swiftlang/swift)
 from NixOS.** The official `build-script` doesn't build on NixOS; this makes the full
@@ -309,8 +309,12 @@ what `SwiftCompilerSources` needs. The pieces, all under `build/`:
   from the ninja whole-module commands (one entry per `.swift` file, reusing the module's real
   `-I`/`-sdk` args) and merge with the C++ one. The `argv0` of each Swift entry **must** be an
   absolute path to your toolchain `swiftc`: sourcekit-lsp resolves the per-file toolchain from
-  it, and a bare `swiftc` gives *"Failed to determine toolchain"* and empty results. Point the
-  root symlink at the merged file.
+  it, and a bare `swiftc` gives *"Failed to determine toolchain"* and empty results. You need
+  **two** gitignored symlinks to this merged file: one at the git repo root (clangd roots there,
+  via `.git`), and one inside `SwiftCompilerSources/`, because that folder has a `Package.swift`
+  so helix roots the Swift workspace there and looks for the database next to it, not at the repo
+  root. Miss the second one and every Swift file falls back to *"No such module 'SIL'"* with no
+  goto-definition. The entries are absolute paths, so the same merged file serves both roots.
 - **The two SourceKit plugins.** Hover works through plain sourcekitd, but completion routes
   through `libSwiftSourceKitClientPlugin.so` and `libSwiftSourceKitPlugin.so`. Build them and
   drop them into the toolchain's `usr/lib/` (where `Toolchain.findDylib` looks, next to
