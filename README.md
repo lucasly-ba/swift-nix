@@ -1,4 +1,4 @@
-# Build Swift from source on NixOS (compiler + C++ interop + Foundation)
+# Build Swift from source on NixOS (compiler + C++ interop + Foundation + editor LSP)
 
 **The entry point for contributing to [`swiftlang/swift`](https://github.com/swiftlang/swift)
 from NixOS.** The official `build-script` doesn't build on NixOS; this makes the full
@@ -254,6 +254,93 @@ echo 'import Foundation; print(UUID(), Date(timeIntervalSince1970: 0))' > hello.
 
 ---
 
+## 4. Editor setup (LSP)
+
+Both language servers work against this build: **clangd** for the C++ compiler sources, and
+**sourcekit-lsp** for the Swift optimizer passes in `SwiftCompilerSources/`. Neither writes
+inside the Swift tree: all they need is a gitignored `compile_commands.json` symlink at the
+repo root, plus artifacts under `build/`. Examples below are for helix; the same commands and
+flags carry over to any LSP client (nvim, VS Code, emacs).
+
+### C++ (clangd)
+
+The build already emits a `compile_commands.json`. Symlink it to the repo root so clangd finds
+it. Use an absolute path, because the build dir sits one level up from `swift/`, not inside it:
+
+```sh
+ln -sfn "$PWD/build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/swift-linux-x86_64/compile_commands.json" \
+  swift/compile_commands.json
+```
+
+The one NixOS gotcha: the database's compiler is the nix **clang wrapper**, which injects the
+glibc, libstdc++ and gcc include paths at runtime via `CCC_OVERRIDE_OPTIONS`. clangd does not
+replay that, so `<utility>` and `stddef.h` come up as *"file not found"*. Launch clangd with
+`--query-driver` so it interrogates the real build compiler and picks those paths up:
+
+```toml
+# ~/.config/helix/languages.toml
+[language-server.clangd]
+command = "clangd"
+args = ["--query-driver=/nix/store/*/bin/*g++", "--background-index"]
+```
+
+A `.clangd` with `--gcc-install-dir=` is *not* enough (it still misses the builtin `stddef.h`);
+`--query-driver` is the correct fix. Sanity-check with `clangd --check=<some .cpp>`: 0 errors.
+
+### Swift (sourcekit-lsp)
+
+sourcekit-lsp for `SwiftCompilerSources/` has to be **built from the toolchain you built**, not
+a prebuilt one. Linux Swift has no stable stdlib ABI, so a sourcekit-lsp of any other version
+crashes the moment it loads your 6.5-dev `sourcekitd` in-process (`undefined symbol
+_swift_backtrace_isThunkFunction` and friends). And `SwiftCompilerSources` specifically needs
+*your* sourcekitd: it reads the compiler's own SIL/AST bridging `.swiftmodule`s, built by your
+exact commit, so no foreign toolchain can serve it.
+
+The build-script route to sourcekit-lsp goes through swiftpm and the new Swift Build engine,
+which is its own multi-layer fight on this custom toolchain. The shortcut that works: build
+sourcekit-lsp **directly with CMake**, using the shim swiftc from `.#full`. Its `CMakeLists.txt`
+marks swiftpm as optional and keeps the `compile_commands.json` build system, which is exactly
+what `SwiftCompilerSources` needs. The pieces, all under `build/`:
+
+- **sourcekit-lsp, indexstore-db and swift-syntax**, each built by their own CMake against the
+  shim toolchain (swift-syntax must be the 6.5 one; the compiler's host copy is bootstrap
+  5.10.1 and won't load). Pass `-D NO_SWIFTPM_DEPENDENCY` so the swiftpm-only sources drop out.
+- **A merged `compile_commands.json`.** The C++ database has no Swift entries, so generate them
+  from the ninja whole-module commands (one entry per `.swift` file, reusing the module's real
+  `-I`/`-sdk` args) and merge with the C++ one. The `argv0` of each Swift entry **must** be an
+  absolute path to your toolchain `swiftc`: sourcekit-lsp resolves the per-file toolchain from
+  it, and a bare `swiftc` gives *"Failed to determine toolchain"* and empty results. Point the
+  root symlink at the merged file.
+- **The two SourceKit plugins.** Hover works through plain sourcekitd, but completion routes
+  through `libSwiftSourceKitClientPlugin.so` and `libSwiftSourceKitPlugin.so`. Build them and
+  drop them into the toolchain's `usr/lib/` (where `Toolchain.findDylib` looks, next to
+  `libsourcekitdInProc.so`). Without them completion returns `missing key.offset`, 0 items.
+- **A launcher** at `…/sourcekit-lsp-cmake-build/bin/sourcekit-lsp-nixos`. helix starts the
+  server from a plain shell, so the launcher pulls in the `.#full` environment itself. It uses
+  `nix print-dev-env`, *not* `nix develop --command`: the latter runs the flake shellHook, whose
+  banner lands on stdout and corrupts the LSP JSON-RPC stream. It then exports
+  `SOURCEKIT_TOOLCHAIN_PATH` (so requests use your `sourcekitd`) and forces
+  `--default-workspace-type compilationDatabase`.
+
+Point helix at the launcher:
+
+```toml
+# ~/.config/helix/languages.toml
+[language-server.sourcekit-lsp]
+command = "…/build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/sourcekit-lsp-cmake-build/bin/sourcekit-lsp-nixos"
+
+[[language]]
+name = "swift"
+language-servers = ["sourcekit-lsp"]
+```
+
+Open a file under `SwiftCompilerSources/`, give the first module build ~25s, and hover plus
+completion work. The build steps above are captured under
+`build/Ninja-RelWithDebInfoAssert+swift-DebugAssert/lsp-scripts/`; folding them into a single
+`dobuild.sh sourcekit-lsp` sub-command is the next step.
+
+---
+
 ## What was fixed (NixOS-specific)
 
 Each lives in `flake.nix` with inline comments; the git history has one commit per fix.
@@ -348,6 +435,8 @@ compiler, so its binary modules load directly and no `.swiftinterface` rebuild h
 | libdispatch                       | ✅ builds                                |
 | Foundation                        | ✅ builds, verified `import Foundation` (Date/JSON/UUID/NSString…) |
 | Relocatable installed toolchain   | ⚠️ assemble with `ninja … install DESTDIR=…` (see *import Foundation*) |
+| C++ LSP (clangd)                  | ✅ works in helix, hover/completion/diagnostics (see §4) |
+| Swift LSP (sourcekit-lsp)         | ✅ works on `SwiftCompilerSources/`, hover/completion; ⚠️ build not yet one command (see §4) |
 
 A clean single `dobuild.sh` run builds the compiler, the stdlib, the C++ interop overlay,
 libdispatch **and Foundation**, exiting 0 (0 failures) in ~40 min on a warm cache.
